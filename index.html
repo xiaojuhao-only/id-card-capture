@@ -231,10 +231,14 @@ const CFG = {
   // —— KTP 正面人像校验 ——
   faceCheck: true,      // 正面必须检测到人像才拍摄
   faceBox: { x0: 0.70, y0: 0.22, x1: 0.95, y1: 0.74 },     // 人像框在卡面上的位置（与 CSS --face-* 一致）
-  faceAccept: { x0: 0.66, y0: 0.16, x1: 0.99, y1: 0.80 },  // 人脸中心落在这个范围内算放对
+  faceAccept: { x0: 0.69, y0: 0.20, x1: 0.96, y1: 0.70 },  // 人脸中心必须落在人像框内（略放宽 1~2%）
   faceSearch: { x0: 0.60, y0: 0.10, x1: 1.00, y1: 0.86 },  // 在卡面这块区域里找人脸
-  faceMinScore: 0.5,    // 人脸检测置信度下限
-  faceMinW: 0.06,       // 人脸宽度至少占卡宽多少
+  faceMinScore: 0.75,   // 人脸检测置信度下限（取景时）
+  faceCaptureScore: 0.8,// 拍照后复核的置信度下限
+  faceMinW: 0.07,       // 人脸宽度占卡宽的范围：KTP 照片里的脸约 0.10~0.20
+  faceMaxW: 0.26,
+  faceHits: 3,          // 连续几次检测通过才算人像放好（约 0.75 秒）
+  faceGuideTol: { x: 0.03, y: 0.05 }, // 人脸中心允许超出屏幕示意框多少（占取景框宽/高）
   faceInterval: 250,    // 取景时每隔多少毫秒检测一次人像
   faceFresh: 800,       // 人像检测结果多久内有效
   faceMissHint: 2,      // 连续几次没检测到才提示（防闪烁）
@@ -336,7 +340,7 @@ const faceGuide = $('faceGuide');
 
 /* ====================== 人像检测（MediaPipe BlazeFace，浏览器本地运行） ====================== */
 let faceDet = null, faceStatus = CFG.faceCheck ? 'loading' : 'off';   // loading | ready | failed | off
-let faceState = null, faceMiss = 0, lastFaceT = 0, failKind = null;
+let faceState = null, faceMiss = 0, faceStreak = 0, lastFaceT = 0, failKind = null;
 async function loadFace() {
   if (!CFG.faceCheck) return;
   for (const lib of FACE_LIBS) {
@@ -365,7 +369,29 @@ function homInv(M) {
   return (x, y) => { const w = k[6] * x + k[7] * y + k[8]; return [(k[0] * x + k[1] * y + k[2]) / w, (k[3] * x + k[4] * y + k[5]) / w]; };
 }
 // 在卡面区域 region（u,v ∈ 0..1）里找人脸；quad 为卡片四角在 src 上的坐标 [TL,TR,BR,BL]
-function findFace(src, quad, region, long) {
+// 关键点几何校验：BlazeFace 关键点顺序为 右眼、左眼、鼻尖、嘴、右耳、左耳（相对裁剪图归一化）
+function faceGeometryOk(dt, cw, ch) {
+  const k = dt.keypoints;
+  if (!k || k.length < 4) return false;
+  const P = i => [k[i].x * cw, k[i].y * ch];
+  const re = P(0), le = P(1), no = P(2), mo = P(3);
+  const bw = dt.boundingBox.width;
+  const eyeD = Math.hypot(le[0] - re[0], le[1] - re[1]);
+  const eyeY = (re[1] + le[1]) / 2;
+  return eyeD / bw > 0.25 && eyeD / bw < 0.7          // 两眼间距与脸宽比例正常
+    && Math.abs(le[1] - re[1]) < eyeD * 0.35            // 两眼大致水平
+    && eyeY < no[1] && no[1] < mo[1]                     // 眼睛在鼻子上方，鼻子在嘴上方（正着放）
+    && (mo[1] - eyeY) / bw > 0.2 && (mo[1] - eyeY) / bw < 0.8;
+}
+// 人脸中心是否落在屏幕示意框（取景框里的人像框）附近；gv 为取景框在视频坐标中的位置
+function inGuideBox(gv, x, y) {
+  const F = CFG.faceBox, t = CFG.faceGuideTol;
+  const gu = (x - gv.x) / gv.w, gvv = (y - gv.y) / gv.h;
+  return { ok: gu >= F.x0 - t.x && gu <= F.x1 + t.x && gvv >= F.y0 - t.y && gvv <= F.y1 + t.y, gu, gv: gvv };
+}
+// opts: minScore 置信度下限；flip 把裁剪图转 180° 再检测（检测器认不出倒置的脸）
+function findFace(src, quad, region, long, opts = {}) {
+  const minScore = opts.minScore || CFG.faceMinScore, flip = !!opts.flip;
   const M = sqToQuad(quad), inv = homInv(M);
   const P = (u, v) => { const dd = M.g * u + M.h * v + 1; return [(M.a * u + M.b * v + M.c) / dd, (M.d * u + M.e * v + M.f) / dd]; };
   const cs = [P(region.x0, region.y0), P(region.x1, region.y0), P(region.x1, region.y1), P(region.x0, region.y1)];
@@ -376,19 +402,27 @@ function findFace(src, quad, region, long) {
   if (bw < 16 || bh < 16) return { found: false };
   const sc = long / Math.max(bw, bh);
   fcv.width = Math.max(1, Math.round(bw * sc)); fcv.height = Math.max(1, Math.round(bh * sc));
+  if (flip) { fctx.save(); fctx.translate(fcv.width, fcv.height); fctx.rotate(Math.PI); }
   fctx.drawImage(src, x0, y0, bw, bh, 0, 0, fcv.width, fcv.height);
+  if (flip) fctx.restore();
   let dets = [];
   try { dets = faceDet.detect(fcv).detections || []; } catch (e) { console.warn(e); return { found: false }; }
   let bestD = null;
-  for (const dt of dets) { const s = dt.categories && dt.categories[0] ? dt.categories[0].score : 0; if (s >= CFG.faceMinScore && (!bestD || s > bestD.s)) bestD = { dt, s }; }
+  for (const dt of dets) {
+    const s = dt.categories && dt.categories[0] ? dt.categories[0].score : 0;
+    if (s >= minScore && faceGeometryOk(dt, fcv.width, fcv.height) && (!bestD || s > bestD.s)) bestD = { dt, s };
+  }
   if (!bestD) return { found: false };
   const bb = bestD.dt.boundingBox;
-  const c = inv(x0 + (bb.originX + bb.width / 2) / sc, y0 + (bb.originY + bb.height / 2) / sc);
-  const l = inv(x0 + bb.originX / sc, y0 + (bb.originY + bb.height / 2) / sc), r = inv(x0 + (bb.originX + bb.width) / sc, y0 + (bb.originY + bb.height / 2) / sc);
+  // 裁剪图坐标 → 源图坐标（转过 180° 的要转回来）
+  const toSrc = (px, py) => flip ? [x0 + (fcv.width - px) / sc, y0 + (fcv.height - py) / sc] : [x0 + px / sc, y0 + py / sc];
+  const cS = toSrc(bb.originX + bb.width / 2, bb.originY + bb.height / 2);
+  const c = inv(cS[0], cS[1]);
+  const l = inv(...toSrc(bb.originX, bb.originY + bb.height / 2)), r = inv(...toSrc(bb.originX + bb.width, bb.originY + bb.height / 2));
   const fw = Math.abs(r[0] - l[0]);
   const A = CFG.faceAccept;
-  const inBox = c[0] >= A.x0 && c[0] <= A.x1 && c[1] >= A.y0 && c[1] <= A.y1 && fw >= CFG.faceMinW;
-  return { found: true, inBox, score: bestD.s, u: c[0], v: c[1], w: fw };
+  const inBox = c[0] >= A.x0 && c[0] <= A.x1 && c[1] >= A.y0 && c[1] <= A.y1 && fw >= CFG.faceMinW && fw <= CFG.faceMaxW;
+  return { found: true, inBox, score: bestD.s, u: c[0], v: c[1], w: fw, sx: cS[0], sy: cS[1] };
 }
 // 对一帧检测结果做人像校验，更新 faceState
 function checkFaceLive(r, now) {
@@ -401,17 +435,24 @@ function checkFaceLive(r, now) {
     const g = findFace(video, vq, { x0: 0, y0: 0, x1: 1, y1: 1 }, 448);
     if (g.found) kind = 'faceWrongPlace';
     else {
-      // 人脸检测器认不出倒置的脸：把卡片转 180° 再找一次，判断是不是拿反了
-      const flipped = findFace(video, [vq[2], vq[3], vq[0], vq[1]], CFG.faceSearch, 256);
+      // 检测器认不出倒置的脸：把卡片左上角当右下角、裁剪图转 180° 再找一次，判断是不是拿反了
+      const flipped = findFace(video, [vq[2], vq[3], vq[0], vq[1]], CFG.faceSearch, 256, { flip: true });
       kind = flipped.found && flipped.inBox ? 'upsideDown' : 'noFace';
     }
   } else if (!f.inBox) kind = 'faceWrongPlace';
+  else {
+    // 除了卡面位置对，还要求人脸在屏幕示意框附近
+    const g = inGuideBox(guideInVideo(orient), f.sx, f.sy);
+    f.gu = g.gu; f.gv = g.gv;
+    if (!g.ok) kind = 'faceWrongPlace';
+  }
   faceState = { ok: !kind, kind, t: now, f };
   faceMiss = kind ? faceMiss + 1 : 0;
+  faceStreak = kind ? 0 : faceStreak + 1;
 }
 function faceOkNow(now) {
   if (side !== 'front' || !CFG.faceCheck) return true;
-  return faceStatus === 'ready' && !!faceState && faceState.ok && now - faceState.t < CFG.faceFresh;
+  return faceStatus === 'ready' && !!faceState && faceState.ok && faceStreak >= CFG.faceHits && now - faceState.t < CFG.faceFresh;
 }
 function faceHint() {
   if (side !== 'front' || !CFG.faceCheck) return null;
@@ -644,7 +685,7 @@ function drawOverlay(r) {
     const a = procToScreen(r, [0, 0]), z = procToScreen(r, [pc.width, pc.height]);
     octx.strokeStyle = 'rgba(0,200,255,.6)'; octx.lineWidth = 1; octx.setLineDash([4, 4]);
     octx.strokeRect(a[0], a[1], z[0] - a[0], z[1] - a[1]); octx.setLineDash([]);
-    $('debug').textContent = `orient ${r.o}  sides ${r.nSides}/4  ok ${r.ok}\nbright ${r.m.bright.toFixed(0)}  glare ${(r.m.glare * 100).toFixed(1)}%  sharp ${r.m.sharp.toFixed(1)}\nstable ${stable}  state ${state}\nface ${faceStatus} ${faceState ? (faceState.ok ? 'OK' : faceState.kind) + (faceState.f && faceState.f.found ? ` u${faceState.f.u.toFixed(2)} v${faceState.f.v.toFixed(2)} w${faceState.f.w.toFixed(2)} s${faceState.f.score.toFixed(2)}` : '') : '-'}  miss ${faceMiss}`;
+    $('debug').textContent = `orient ${r.o}  sides ${r.nSides}/4  ok ${r.ok}\nbright ${r.m.bright.toFixed(0)}  glare ${(r.m.glare * 100).toFixed(1)}%  sharp ${r.m.sharp.toFixed(1)}\nstable ${stable}  state ${state}\nface ${faceStatus} ${faceState ? (faceState.ok ? 'OK' : faceState.kind) + (faceState.f && faceState.f.found ? ` u${faceState.f.u.toFixed(2)} v${faceState.f.v.toFixed(2)} w${faceState.f.w.toFixed(2)} s${faceState.f.score.toFixed(2)}` : '') : '-'}  miss ${faceMiss} streak ${faceStreak}`;
   }
   octx.lineCap = 'round'; octx.lineJoin = 'round';
   if (r.ok) {
@@ -716,7 +757,7 @@ function tick(now) {
       // 卡片稳定 + （正面）人像在框内，才开始倒计时
       if (stable >= CFG.stableFrames && faceOkNow(now)) { startCountdown(now); return; }
     } else {
-      stable = 0; prevQuad = null; faceState = null; faceMiss = 0; setFaceGuide('');
+      stable = 0; prevQuad = null; faceState = null; faceMiss = 0; faceStreak = 0; setFaceGuide('');
       if (r && r.m.bright < CFG.minBright) h = 'tooDark';
       else if (r && r.nSides >= 2) h = 'align';
     }
@@ -763,7 +804,7 @@ function grab(r) {
   const W = video.videoWidth, H = video.videoHeight;
   if (bestCanvas.width !== W || bestCanvas.height !== H) { bestCanvas.width = W; bestCanvas.height = H; }
   bestCanvas.getContext('2d').drawImage(video, 0, 0, W, H);
-  best = { quad: r.quad.map(p => procToVideo(r, p)), o: r.o };
+  best = { quad: r.quad.map(p => procToVideo(r, p)), o: r.o, gv: guideInVideo(r.o) };
 }
 
 /* ====================== 拍照 & 透视校正 ====================== */
@@ -783,7 +824,13 @@ function capture() {
     let face = null;
     if (side === 'front' && CFG.faceCheck) {
       const W = oc.width, H = oc.height;
-      face = faceStatus === 'ready' ? findFace(oc, [[0, 0], [W, 0], [W, H], [0, H]], CFG.faceSearch, 320) : { found: false };
+      face = faceStatus === 'ready' ? findFace(oc, [[0, 0], [W, 0], [W, H], [0, H]], CFG.faceSearch, 320, { minScore: CFG.faceCaptureScore }) : { found: false };
+      if (face.found && face.inBox && best.gv) {
+        // 把校正图上的人脸位置换回拍照那一帧的屏幕位置，确认在示意框附近
+        const M = sqToQuad(best.quad), dd = M.g * face.u + M.h * face.v + 1;
+        const g = inGuideBox(best.gv, (M.a * face.u + M.b * face.v + M.c) / dd, (M.d * face.u + M.e * face.v + M.f) / dd);
+        if (!g.ok) face.inBox = false;
+      }
       if (face.found && !face.inBox) failKind = 'faceWrongPlace';
       else failKind = face.found ? null : (faceStatus === 'ready' ? 'noFace' : 'faceLoadFail');
     } else failKind = null;
@@ -860,7 +907,7 @@ function render() {
 function startSide(s) {
   side = s; state = 'framing'; orient = 'land'; hint = null;
   stable = 0; prevQuad = null; otherHits = 0; best = null;
-  faceState = null; faceMiss = 0; failKind = null; setFaceGuide('');
+  faceState = null; faceMiss = 0; faceStreak = 0; failKind = null; setFaceGuide('');
   shotEl.removeAttribute('src');
   layout(); render();
   if (demo) demo.reset();
@@ -1010,7 +1057,7 @@ function sampleCard(kind) {
     x.font = '600 19px Arial';
     ['Nama', 'Tempat/Tgl Lahir', 'Jenis Kelamin', 'Alamat', '   RT/RW', '   Kel/Desa', '   Kecamatan', 'Agama', 'Status Perkawinan', 'Pekerjaan', 'Kewarganegaraan', 'Berlaku Hingga']
       .forEach((s, i) => { x.fillText(s, 30, 176 + i * 28); x.fillText(': SAMPLE', 220, 176 + i * 28); });
-    const P = { x: 0.70 * 856, y: 0.22 * 540, w: 0.25 * 856, h: 0.52 * 540 };
+    const P = { x: (params.get('demo') === 'faceleft' ? 0.05 : 0.70) * 856, y: 0.22 * 540, w: 0.25 * 856, h: 0.52 * 540 };
     x.fillStyle = '#c0392b'; x.fillRect(P.x, P.y, P.w, P.h);
     if (!params.has('noface') && params.get('demo') !== 'noface') drawFace(x, P);
     x.fillStyle = '#10243a'; x.font = '600 17px Arial'; x.textAlign = 'center';
