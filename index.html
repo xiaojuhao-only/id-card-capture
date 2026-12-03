@@ -1,0 +1,1071 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>证件自动拍照</title>
+<style>
+  :root{
+    --accent:#E4002B; --ok:#1EA672; --hint:#FFD27A; --warn:#FFB020;
+    --face-x:70%; --face-y:22%; --face-w:25%; --face-h:52%;
+    --fx:20px; --fy:200px; --fw:320px; --fh:200px;
+    --safe-b:env(safe-area-inset-bottom,0px);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;color:#fff;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Noto Sans SC","Segoe UI",Roboto,sans-serif;
+    -webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+  button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+  #app{position:fixed;inset:0;overflow:hidden;background:#000}
+
+  video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;transition:opacity .35s}
+  #app[data-state="analyzing"] video,#app[data-state="success"] video{opacity:0}
+
+  /* 取景框：用超大 box-shadow 做外部遮罩 */
+  #frame{position:absolute;left:var(--fx);top:var(--fy);width:var(--fw);height:var(--fh);
+    border:3px solid #fff;border-radius:14px;box-shadow:0 0 0 200vmax rgba(0,0,0,.58);
+    transition:left .35s ease,top .35s ease,width .35s ease,height .35s ease,border-color .25s,box-shadow .35s}
+  #app[data-state="countdown"] #frame{border-color:var(--accent)}
+  #app[data-state="analyzing"] #frame,#app[data-state="success"] #frame{border-color:var(--ok);box-shadow:0 0 0 200vmax #000}
+
+  #shot{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:11px;display:none}
+  #app[data-state="analyzing"] #shot,#app[data-state="success"] #shot,#app[data-state="failed"] #shot{display:block}
+  #app[data-state="failed"] video{opacity:0}
+  #app[data-state="failed"] #frame{border-color:var(--warn);box-shadow:0 0 0 200vmax #000}
+
+  /* KTP 正面人像框：e-KTP 照片在卡面右侧 */
+  .faceguide{position:absolute;left:var(--face-x);top:var(--face-y);width:var(--face-w);height:var(--face-h);
+    border:2px dashed rgba(255,255,255,.85);border-radius:8px;display:none;flex-direction:column;align-items:center;justify-content:flex-end;
+    padding-bottom:4px;transition:border-color .2s,background .2s}
+  .faceguide svg{width:62%;height:auto;opacity:.55}
+  .faceguide span{font-size:11px;color:rgba(255,255,255,.9);margin-top:2px;white-space:nowrap}
+  .faceguide.ok{border-style:solid;border-color:#3DDC97;background:rgba(61,220,151,.12)}
+  .faceguide.bad{border-color:var(--warn);background:rgba(255,176,32,.14)}
+  #app[data-side="front"][data-state="framing"] .faceguide,
+  #app[data-side="front"][data-state="countdown"] .faceguide,
+  #app[data-side="front"][data-state="failed"] .faceguide{display:flex}
+  #app[data-state="failed"] .faceguide svg{display:none}
+  .warnicon{width:40px;height:40px;border-radius:50%;background:var(--warn);margin:0 auto 14px;display:none;align-items:center;justify-content:center;color:#111;font-weight:800;font-size:24px}
+  #app[data-state="failed"] .warnicon{display:flex;animation:pop .35s ease-out}
+
+  /* 分析时的扫光 */
+  .sheen{position:absolute;top:-16%;bottom:-16%;left:-30%;width:32%;display:none;pointer-events:none;
+    background:linear-gradient(90deg,rgba(255,255,255,0),rgba(255,255,255,.92) 50%,rgba(255,255,255,0));
+    clip-path:polygon(0 10%,100% 0,100% 100%,0 90%);mix-blend-mode:screen;opacity:.85}
+  #app[data-state="analyzing"] .sheen{display:block;animation:sweep 1.15s ease-in-out infinite alternate}
+  @keyframes sweep{from{left:-12%;clip-path:polygon(0 10%,100% 0,100% 100%,0 90%)}to{left:80%;clip-path:polygon(0 0,100% 10%,100% 90%,0 100%)}}
+
+  .count{position:absolute;left:50%;top:50%;width:92px;height:92px;margin:-46px 0 0 -46px;border-radius:16px;
+    background:rgba(18,18,18,.88);border:2px solid rgba(255,255,255,.55);display:none;align-items:center;justify-content:center;
+    font-size:52px;font-weight:700;font-variant-numeric:tabular-nums}
+  #app[data-state="countdown"] .count{display:flex}
+  .count.pop{animation:pop .35s ease-out}
+  @keyframes pop{from{transform:scale(.6);opacity:.2}to{transform:scale(1);opacity:1}}
+
+  #overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+
+  header{position:absolute;left:0;right:0;bottom:calc(100% - var(--fy) + 22px);padding:0 24px;text-align:center;
+    transition:bottom .35s ease}
+  .progress{width:156px;height:6px;border-radius:3px;background:rgba(255,255,255,.25);margin:0 auto 26px;overflow:hidden;display:none}
+  .progress i{display:block;height:100%;width:0;background:var(--ok);border-radius:3px}
+  #app[data-state="analyzing"] .progress{display:block}
+  #app[data-state="analyzing"] .progress i{animation:fill var(--analyze-ms,2200ms) linear forwards}
+  @keyframes fill{to{width:100%}}
+  .okicon{width:40px;height:40px;border-radius:50%;background:var(--ok);margin:0 auto 14px;display:none;align-items:center;justify-content:center}
+  #app[data-state="success"] .okicon{display:flex;animation:pop .35s ease-out}
+  h1{margin:0;font-size:22px;font-weight:700;line-height:1.35;letter-spacing:.5px}
+  #sub{margin:10px 0 0;font-size:15px;color:rgba(255,255,255,.72);min-height:1.4em;line-height:1.4}
+  #sub.hint{color:var(--hint)}
+  #app[data-state="analyzing"] #sub{visibility:hidden}
+
+  #secure{position:absolute;left:0;right:0;top:calc(var(--fy) + var(--fh) + 14px);text-align:center;font-size:13px;
+    color:rgba(255,255,255,.85);display:flex;align-items:center;justify-content:center;gap:6px;transition:top .35s ease}
+
+  #help{position:absolute;right:16px;bottom:calc(24px + var(--safe-b));width:40px;height:40px;border-radius:50%;
+    background:#fff;color:#111;font-size:22px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  #app[data-state="success"] #help{display:none}
+
+  .cta{position:absolute;left:16px;right:16px;bottom:calc(24px + var(--safe-b));display:none;flex-direction:column;gap:6px;align-items:stretch}
+  #app[data-state="success"] .cta,#app[data-state="failed"] .cta{display:flex}
+  #app[data-state="failed"] #retakeBtn,#app[data-state="failed"] #help{display:none}
+  .btn{height:54px;border-radius:14px;background:var(--accent);color:#fff;font-size:17px;font-weight:600;width:100%}
+  .btn:active{filter:brightness(.9)}
+  .link{height:40px;color:rgba(255,255,255,.75);font-size:15px}
+
+  #flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none}
+  #flash.on{animation:flash .45s ease-out}
+  @keyframes flash{from{opacity:.85}to{opacity:0}}
+
+  /* 全屏页面：开始 / 出错 / 完成 */
+  .screen{position:absolute;inset:0;background:#0b0b0c;display:none;overflow:auto;-webkit-overflow-scrolling:touch}
+  .screen.show{display:block}
+  .screen-inner{min-height:100%;max-width:440px;margin:0 auto;padding:56px 24px calc(28px + var(--safe-b));display:flex;flex-direction:column}
+  .screen h2{margin:28px 0 10px;font-size:24px;text-align:center}
+  .screen p{margin:0;color:rgba(255,255,255,.7);font-size:15px;line-height:1.6;text-align:center}
+  .grow{flex:1}
+  .illus{margin:24px auto 0;width:200px;height:126px;border:3px solid #fff;border-radius:14px;position:relative}
+  .illus::before{content:"";position:absolute;left:14px;top:18px;width:46px;height:58px;border-radius:6px;background:rgba(255,255,255,.25)}
+  .illus::after{content:"";position:absolute;left:74px;top:24px;width:96px;height:8px;border-radius:4px;background:rgba(255,255,255,.25);
+    box-shadow:0 18px 0 rgba(255,255,255,.25),0 36px 0 -1px rgba(255,255,255,.2),-60px 64px 0 0 rgba(255,255,255,.18)}
+  .err{color:var(--hint)!important;margin-top:16px!important}
+  .done-grid{display:flex;flex-direction:column;gap:16px;margin:24px 0}
+  figure{margin:0;background:#1a1a1c;border-radius:14px;padding:12px}
+  figure img{display:block;max-width:100%;max-height:46vh;margin:0 auto;border-radius:8px}
+  figcaption{display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:14px;color:rgba(255,255,255,.8)}
+  figcaption a{color:#fff;background:rgba(255,255,255,.12);padding:6px 14px;border-radius:999px;text-decoration:none;font-size:13px}
+  .done-icon{width:56px;height:56px;border-radius:50%;background:var(--ok);display:flex;align-items:center;justify-content:center;margin:0 auto}
+
+  /* 帮助弹层 */
+  #sheet{position:absolute;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-end}
+  #sheet.show{display:flex}
+  .sheet-card{width:100%;background:#fff;color:#111;border-radius:18px 18px 0 0;padding:22px 22px calc(18px + var(--safe-b));animation:up .25s ease-out}
+  @keyframes up{from{transform:translateY(30%);opacity:.4}}
+  .sheet-card h3{margin:0 0 12px;font-size:18px}
+  .sheet-card ol{margin:0 0 18px;padding-left:20px;line-height:1.9;font-size:15px;color:#333}
+  .sheet-card .btn{height:48px}
+
+  #debug{position:absolute;left:8px;bottom:calc(8px + var(--safe-b));font:11px/1.4 ui-monospace,Menlo,monospace;background:rgba(0,0,0,.6);padding:4px 6px;border-radius:4px;white-space:pre;display:none}
+</style>
+</head>
+<body>
+<div id="app" data-state="start" data-orient="land">
+  <video id="video" autoplay playsinline muted></video>
+
+  <div id="frame">
+    <img id="shot" alt="">
+    <div class="faceguide" id="faceGuide">
+      <svg viewBox="0 0 60 64" fill="none" stroke="#fff" stroke-width="3"><circle cx="30" cy="22" r="13"/><path d="M6 62c2-14 12-21 24-21s22 7 24 21"/></svg>
+      <span data-t="faceLabel"></span>
+    </div>
+    <div class="sheen"></div>
+    <div class="count" id="count">3</div>
+  </div>
+  <canvas id="overlay"></canvas>
+
+  <header>
+    <div class="progress"><i></i></div>
+    <div class="warnicon">!</div>
+    <div class="okicon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+    <h1 id="title"></h1>
+    <p id="sub"></p>
+  </header>
+
+  <div id="secure">
+    <svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor"><path d="M6 0a3.5 3.5 0 0 0-3.5 3.5V5.5H2a1.5 1.5 0 0 0-1.5 1.5v5.5A1.5 1.5 0 0 0 2 14h8a1.5 1.5 0 0 0 1.5-1.5V7A1.5 1.5 0 0 0 10 5.5h-.5V3.5A3.5 3.5 0 0 0 6 0zm2 5.5H4V3.5a2 2 0 1 1 4 0z"/></svg>
+    <span data-t="secure"></span>
+  </div>
+
+  <button id="help" aria-label="help">?</button>
+
+  <div class="cta">
+    <button class="link" id="retakeBtn" data-t="retake"></button>
+    <button class="btn" id="nextBtn"></button>
+  </div>
+
+  <div id="flash"></div>
+  <div id="debug"></div>
+
+  <!-- 开始 / 出错 -->
+  <section class="screen show" id="startScreen">
+    <div class="screen-inner">
+      <div class="illus"></div>
+      <h2 data-t="startTitle"></h2>
+      <p data-t="startDesc"></p>
+      <p class="err" id="errMsg" hidden></p>
+      <div class="grow"></div>
+      <button class="btn" id="startBtn" data-t="startBtn"></button>
+      <button class="link" id="demoBtn" data-t="demoLink" style="margin-top:6px"></button>
+    </div>
+  </section>
+
+  <!-- 完成 -->
+  <section class="screen" id="doneScreen">
+    <div class="screen-inner">
+      <div class="done-icon"><svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+      <h2 data-t="doneTitle"></h2>
+      <p data-t="doneSub"></p>
+      <div class="done-grid">
+        <figure><img id="imgFront" alt=""><figcaption><span data-t="front"></span><a id="dlFront" download="id_front.jpg" data-t="download"></a></figcaption></figure>
+        <figure><img id="imgBack" alt=""><figcaption><span data-t="back"></span><a id="dlBack" download="id_back.jpg" data-t="download"></a></figcaption></figure>
+      </div>
+      <button class="btn" id="restartBtn" data-t="restart"></button>
+    </div>
+  </section>
+
+  <div id="sheet">
+    <div class="sheet-card">
+      <h3 data-t="helpTitle"></h3>
+      <ol id="tips"></ol>
+      <button class="btn" id="sheetClose" data-t="gotIt"></button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ====================== 配置 ====================== */
+const CFG = {
+  ratio: 85.6 / 54,     // ID-1 证件宽高比（身份证 / 驾照 / 银行卡）
+  procLong: 280,        // 检测时取景框长边缩放到多少像素
+  bandOut: 0.14,        // 每条边向框外搜索的范围（占框尺寸）
+  bandIn: 0.12,         // 每条边向框内搜索的范围
+  segments: 12,         // 每条边分成几段找边缘
+  minEdge: 7,           // 边缘最低对比度（灰度级）
+  relEdge: 2.2,         // 边缘强度至少是该段背景中位数的几倍
+  minInlierFrac: 0.58,  // 一条边至少多少段落在同一直线上
+  maxSlope: 0.21,       // 允许的倾斜（≈12°）
+  ratioTol: 0.13,       // 检测出的四边形宽高比容差
+  stableFrames: 6,      // 连续稳定多少帧后开始倒计时
+  stableMove: 0.025,    // 帧间角点位移阈值（占框宽）
+  lostFrames: 5,        // 倒计时中连续丢失多少帧就取消
+  countStep: 800,       // 倒计时每一格毫秒数
+  analyzeMs: 2200,      // “分析...”动画时长
+  procInterval: 66,     // 检测间隔（约 15fps）
+  minBright: 45,        // 平均亮度低于此值提示太暗
+  maxGlare: 0.06,       // 过曝像素占比高于此值提示反光
+  autoRotate: false,    // 证件竖放时取景框自动切到竖向（KTP 固定横向，关闭）
+  outLong: 1000,        // 输出图片长边像素
+  // —— KTP 正面人像校验 ——
+  faceCheck: true,      // 正面必须检测到人像才拍摄
+  faceBox: { x0: 0.70, y0: 0.22, x1: 0.95, y1: 0.74 },     // 人像框在卡面上的位置（与 CSS --face-* 一致）
+  faceAccept: { x0: 0.66, y0: 0.16, x1: 0.99, y1: 0.80 },  // 人脸中心落在这个范围内算放对
+  faceSearch: { x0: 0.60, y0: 0.10, x1: 1.00, y1: 0.86 },  // 在卡面这块区域里找人脸
+  faceMinScore: 0.5,    // 人脸检测置信度下限
+  faceMinW: 0.06,       // 人脸宽度至少占卡宽多少
+  faceInterval: 250,    // 取景时每隔多少毫秒检测一次人像
+  faceFresh: 800,       // 人像检测结果多久内有效
+  faceMissHint: 2,      // 连续几次没检测到才提示（防闪烁）
+  faceMissCancel: 3,    // 倒计时中连续几次没检测到就取消
+};
+// 人像检测库：优先用和页面一起部署的 ./face/，取不到再走 CDN
+const FACE_LIBS = ['./face', 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14'];
+const FACE_MODELS = [
+  './face/blaze_face_short_range.tflite',
+  'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
+];
+
+/* ====================== 文案 ====================== */
+const I18N = {
+  zh: {
+    frontTitle:'为 KTP 正面加框', backTitle:'为 KTP 背面加框', autoSub:'捕捉将自动进行', frontSub:'人像对准右侧人像框，将自动拍摄',
+    faceLabel:'人像', noFace:'未检测到人像，请拍摄 KTP 正面并露出照片', faceWrongPlace:'人像不在人像框内，请把照片对准右侧框（检查证件是否拿反）',
+    upsideDown:'证件拿反了，请把 KTP 转正（照片在右侧）', faceLoading:'正在加载人像检测…', faceLoadFail:'人像检测加载失败，请检查网络后刷新页面',
+    failTitle:'未检测到人像', failSub:'请确认拍的是 KTP 正面，照片放在右侧人像框内',
+    holdTitle:'拍摄照片...', holdSub:'几秒钟内不要移动证件', analyzing:'分析...',
+    success:'已成功处理！', nextBack:'现在让我们捕捉背面', bothDone:'正面和背面都已完成',
+    scanBack:'扫描背面', finish:'完成', retake:'重新拍摄', secure:'所有数据均已加密',
+    align:'请将证件四条边对齐取景框', tooDark:'光线太暗，请移到明亮处', glare:'检测到反光，请调整角度', holdStill:'已识别到证件，请保持不动',
+    startTitle:'拍摄 KTP', startDesc:'我们会用相机拍摄你的 KTP 正反面。证件对准取景框、正面照片对准人像框后会自动拍照。',
+    startBtn:'开始拍摄', demoLink:'没有相机？用演示模式试试',
+    errPerm:'无法使用相机：请在浏览器设置里允许相机权限后重试。', errInsecure:'相机只能在 HTTPS 或 localhost 页面中使用。',
+    errNoCam:'没有找到可用的相机。', errFramed:'当前页面嵌在其他网页里打开，可能无权调用相机。请用演示模式，或把页面部署到自己的 HTTPS 地址再试。', errGeneric:'相机启动失败：', retry:'重试',
+    doneTitle:'拍摄完成', doneSub:'以下是自动裁剪、校正后的证件图片', front:'正面', back:'背面', download:'下载', restart:'重新开始',
+    helpTitle:'拍摄小贴士', gotIt:'知道了',
+    tips:['把证件平放在深色、纯色的桌面上','让证件四条边都贴近白色取景框','避开灯光直射，防止反光','对准后保持手机不动，会自动拍照'],
+  },
+  id: {
+    frontTitle:'Posisikan bagian depan KTP di bingkai', backTitle:'Posisikan bagian belakang KTP di bingkai', autoSub:'Foto akan diambil otomatis', frontSub:'Arahkan pas foto ke kotak wajah di kanan',
+    faceLabel:'Foto', noFace:'Wajah tidak terdeteksi, foto bagian depan KTP dan pastikan pas foto terlihat', faceWrongPlace:'Wajah tidak di kotak foto, arahkan pas foto ke kotak kanan (cek posisi KTP terbalik)',
+    upsideDown:'KTP terbalik, putar hingga pas foto ada di kanan', faceLoading:'Memuat deteksi wajah…', faceLoadFail:'Deteksi wajah gagal dimuat, cek jaringan lalu muat ulang halaman',
+    failTitle:'Wajah tidak terdeteksi', failSub:'Pastikan ini bagian depan KTP dan pas foto ada di kotak kanan',
+    holdTitle:'Mengambil foto...', holdSub:'Jangan gerakkan KTP selama beberapa detik', analyzing:'Menganalisis...',
+    success:'Berhasil diproses!', nextBack:'Sekarang foto bagian belakang', bothDone:'Bagian depan dan belakang selesai',
+    scanBack:'Pindai bagian belakang', finish:'Selesai', retake:'Ambil ulang', secure:'Semua data dienkripsi',
+    align:'Sejajarkan keempat sisi kartu dengan bingkai', tooDark:'Terlalu gelap, pindah ke tempat terang', glare:'Ada pantulan cahaya, ubah sudut kartu', holdStill:'Kartu terdeteksi, tahan posisi',
+    startTitle:'Foto KTP', startDesc:'Kami akan memakai kamera untuk memotret bagian depan dan belakang KTP Anda. Foto diambil otomatis saat kartu pas di bingkai.',
+    startBtn:'Mulai', demoLink:'Tidak ada kamera? Coba mode demo',
+    errPerm:'Kamera tidak bisa dipakai: izinkan akses kamera di pengaturan browser, lalu coba lagi.', errInsecure:'Kamera hanya bisa dipakai di halaman HTTPS atau localhost.',
+    errNoCam:'Kamera tidak ditemukan.', errFramed:'Halaman ini dibuka di dalam halaman lain dan mungkin tidak boleh memakai kamera. Coba mode demo, atau pasang halaman di alamat HTTPS sendiri.', errGeneric:'Gagal membuka kamera: ', retry:'Coba lagi',
+    doneTitle:'Selesai', doneSub:'Foto KTP yang sudah dipotong dan diluruskan otomatis', front:'Depan', back:'Belakang', download:'Unduh', restart:'Ulangi',
+    helpTitle:'Tips memotret', gotIt:'Mengerti',
+    tips:['Letakkan KTP di permukaan gelap dan polos','Dekatkan keempat sisi kartu ke bingkai putih','Hindari cahaya langsung agar tidak memantul','Tahan ponsel, foto diambil otomatis'],
+  },
+  en: {
+    frontTitle:'Frame the front of your KTP', backTitle:'Frame the back of your KTP', autoSub:'Capture will happen automatically', frontSub:'Line up the photo with the face box on the right',
+    faceLabel:'Photo', noFace:'No face found: photograph the front of the KTP with the photo visible', faceWrongPlace:'Face is outside the face box: line the photo up with the right box (is the card upside down?)',
+    upsideDown:'The card is upside down: turn it so the photo is on the right', faceLoading:'Loading face check…', faceLoadFail:'Face check failed to load, check your connection and reload',
+    failTitle:'No face found', failSub:'Make sure this is the front of the KTP and the photo sits in the right-hand box',
+    holdTitle:'Taking photo...', holdSub:"Don't move your ID for a few seconds", analyzing:'Analyzing...',
+    success:'Processed successfully!', nextBack:"Now let's capture the back", bothDone:'Front and back are done',
+    scanBack:'Scan the back', finish:'Done', retake:'Retake', secure:'All data is encrypted',
+    align:'Line up all four edges with the frame', tooDark:'Too dark, move somewhere brighter', glare:'Glare detected, tilt the card a little', holdStill:'ID detected, hold still',
+    startTitle:'Photograph your ID', startDesc:"We'll use your camera to photograph the front and back of your ID. The photo is taken automatically once the card fits the frame.",
+    startBtn:'Start', demoLink:'No camera? Try demo mode',
+    errPerm:'Camera blocked: allow camera access in your browser settings and try again.', errInsecure:'The camera only works on HTTPS or localhost pages.',
+    errNoCam:'No camera found.', errFramed:'This page is open inside another page and may not be allowed to use the camera. Try demo mode, or host the page on your own HTTPS address.', errGeneric:'Could not start the camera: ', retry:'Try again',
+    doneTitle:'All done', doneSub:'Your ID images, cropped and straightened', front:'Front', back:'Back', download:'Download', restart:'Start over',
+    helpTitle:'Tips', gotIt:'Got it',
+    tips:['Lay the card on a dark, plain surface','Bring all four edges close to the white frame','Avoid direct light to prevent glare','Hold still and the photo is taken for you'],
+  },
+};
+const params = new URLSearchParams(location.search);
+const navLang = (navigator.language || '').toLowerCase();
+const lang = I18N[params.get('lang')] ? params.get('lang') : navLang.startsWith('id') || navLang.startsWith('in') ? 'id' : navLang.startsWith('en') ? 'en' : 'zh';
+const T = I18N[lang];
+document.documentElement.lang = lang;
+document.querySelectorAll('[data-t]').forEach(el => { el.textContent = T[el.dataset.t]; });
+document.getElementById('tips').innerHTML = T.tips.map(s => `<li>${s}</li>`).join('');
+document.title = T.startTitle;
+const DEBUG = params.has('debug');
+
+/* ====================== 元素 & 状态 ====================== */
+const $ = id => document.getElementById(id);
+const app = $('app'), video = $('video'), overlay = $('overlay'), octx = overlay.getContext('2d');
+const titleEl = $('title'), subEl = $('sub'), countEl = $('count'), shotEl = $('shot');
+app.style.setProperty('--analyze-ms', CFG.analyzeMs + 'ms');
+if (DEBUG) $('debug').style.display = 'block';
+
+let state = 'start';          // start | framing | countdown | analyzing | success | done
+let side = 'front';           // front | back
+let orient = 'land';          // land | port
+let hint = null;
+let stream = null, demo = null, usedDemo = false;
+let stable = 0, prevQuad = null, otherHits = 0;
+let cdStart = 0, lost = 0, shownCount = 0, lastGood = null, best = null, bestSharp = -1;
+let lastProc = 0;
+const results = {};
+const guides = { land: null, port: null };   // 屏幕坐标
+const bestCanvas = document.createElement('canvas');
+const faceGuide = $('faceGuide');
+{ const f = CFG.faceBox, s = app.style;
+  s.setProperty('--face-x', f.x0 * 100 + '%'); s.setProperty('--face-y', f.y0 * 100 + '%');
+  s.setProperty('--face-w', (f.x1 - f.x0) * 100 + '%'); s.setProperty('--face-h', (f.y1 - f.y0) * 100 + '%'); }
+
+/* ====================== 人像检测（MediaPipe BlazeFace，浏览器本地运行） ====================== */
+let faceDet = null, faceStatus = CFG.faceCheck ? 'loading' : 'off';   // loading | ready | failed | off
+let faceState = null, faceMiss = 0, lastFaceT = 0, failKind = null;
+async function loadFace() {
+  if (!CFG.faceCheck) return;
+  for (const lib of FACE_LIBS) {
+    if (faceDet) break;
+    try {
+      const v = await import(lib + '/vision_bundle.mjs');
+      const fileset = await v.FilesetResolver.forVisionTasks(lib + '/wasm');
+      for (const m of FACE_MODELS) {
+        try {
+          faceDet = await v.FaceDetector.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: m, delegate: 'CPU' }, runningMode: 'IMAGE', minDetectionConfidence: CFG.faceMinScore,
+          });
+          break;
+        } catch (_) { /* 换下一个模型地址 */ }
+      }
+    } catch (e) { console.warn('face lib', lib, e); }
+  }
+  faceStatus = faceDet ? 'ready' : 'failed';
+  if (state === 'framing') render();
+}
+const fcv = document.createElement('canvas'), fctx = fcv.getContext('2d', { willReadFrequently: true });
+// 3x3 单应矩阵求逆：图像坐标 → 卡面坐标 (u,v)
+function homInv(M) {
+  const a = M.a, b = M.b, c = M.c, d = M.d, e = M.e, f = M.f, g = M.g, h = M.h, i = 1;
+  const k = [e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d];
+  return (x, y) => { const w = k[6] * x + k[7] * y + k[8]; return [(k[0] * x + k[1] * y + k[2]) / w, (k[3] * x + k[4] * y + k[5]) / w]; };
+}
+// 在卡面区域 region（u,v ∈ 0..1）里找人脸；quad 为卡片四角在 src 上的坐标 [TL,TR,BR,BL]
+function findFace(src, quad, region, long) {
+  const M = sqToQuad(quad), inv = homInv(M);
+  const P = (u, v) => { const dd = M.g * u + M.h * v + 1; return [(M.a * u + M.b * v + M.c) / dd, (M.d * u + M.e * v + M.f) / dd]; };
+  const cs = [P(region.x0, region.y0), P(region.x1, region.y0), P(region.x1, region.y1), P(region.x0, region.y1)];
+  const SW = src.videoWidth || src.width, SH = src.videoHeight || src.height;
+  const x0 = Math.max(0, Math.min(...cs.map(p => p[0]))), y0 = Math.max(0, Math.min(...cs.map(p => p[1])));
+  const x1 = Math.min(SW, Math.max(...cs.map(p => p[0]))), y1 = Math.min(SH, Math.max(...cs.map(p => p[1])));
+  const bw = x1 - x0, bh = y1 - y0;
+  if (bw < 16 || bh < 16) return { found: false };
+  const sc = long / Math.max(bw, bh);
+  fcv.width = Math.max(1, Math.round(bw * sc)); fcv.height = Math.max(1, Math.round(bh * sc));
+  fctx.drawImage(src, x0, y0, bw, bh, 0, 0, fcv.width, fcv.height);
+  let dets = [];
+  try { dets = faceDet.detect(fcv).detections || []; } catch (e) { console.warn(e); return { found: false }; }
+  let bestD = null;
+  for (const dt of dets) { const s = dt.categories && dt.categories[0] ? dt.categories[0].score : 0; if (s >= CFG.faceMinScore && (!bestD || s > bestD.s)) bestD = { dt, s }; }
+  if (!bestD) return { found: false };
+  const bb = bestD.dt.boundingBox;
+  const c = inv(x0 + (bb.originX + bb.width / 2) / sc, y0 + (bb.originY + bb.height / 2) / sc);
+  const l = inv(x0 + bb.originX / sc, y0 + (bb.originY + bb.height / 2) / sc), r = inv(x0 + (bb.originX + bb.width) / sc, y0 + (bb.originY + bb.height / 2) / sc);
+  const fw = Math.abs(r[0] - l[0]);
+  const A = CFG.faceAccept;
+  const inBox = c[0] >= A.x0 && c[0] <= A.x1 && c[1] >= A.y0 && c[1] <= A.y1 && fw >= CFG.faceMinW;
+  return { found: true, inBox, score: bestD.s, u: c[0], v: c[1], w: fw };
+}
+// 对一帧检测结果做人像校验，更新 faceState
+function checkFaceLive(r, now) {
+  if (faceStatus !== 'ready' || now - lastFaceT < CFG.faceInterval) return;
+  lastFaceT = now;
+  const vq = r.quad.map(p => procToVideo(r, p));
+  let f = findFace(video, vq, CFG.faceSearch, 256);
+  let kind = null;
+  if (!f.found) {
+    const g = findFace(video, vq, { x0: 0, y0: 0, x1: 1, y1: 1 }, 448);
+    if (g.found) kind = 'faceWrongPlace';
+    else {
+      // 人脸检测器认不出倒置的脸：把卡片转 180° 再找一次，判断是不是拿反了
+      const flipped = findFace(video, [vq[2], vq[3], vq[0], vq[1]], CFG.faceSearch, 256);
+      kind = flipped.found && flipped.inBox ? 'upsideDown' : 'noFace';
+    }
+  } else if (!f.inBox) kind = 'faceWrongPlace';
+  faceState = { ok: !kind, kind, t: now, f };
+  faceMiss = kind ? faceMiss + 1 : 0;
+}
+function faceOkNow(now) {
+  if (side !== 'front' || !CFG.faceCheck) return true;
+  return faceStatus === 'ready' && !!faceState && faceState.ok && now - faceState.t < CFG.faceFresh;
+}
+function faceHint() {
+  if (side !== 'front' || !CFG.faceCheck) return null;
+  if (faceStatus === 'loading') return 'faceLoading';
+  if (faceStatus === 'failed') return 'faceLoadFail';
+  if (faceState && !faceState.ok && faceMiss >= CFG.faceMissHint) return faceState.kind;
+  return null;
+}
+function setFaceGuide(cls) { faceGuide.classList.toggle('ok', cls === 'ok'); faceGuide.classList.toggle('bad', cls === 'bad'); }
+
+/* ====================== 布局 ====================== */
+function layout() {
+  const vw = innerWidth, vh = innerHeight, cy = vh * 0.54;
+  let fw = Math.min(vw - 2 * Math.max(16, vw * 0.05), 620, vh * 0.42 * CFG.ratio);
+  let fh = fw / CFG.ratio;
+  guides.land = { x: (vw - fw) / 2, y: cy - fh / 2, w: fw, h: fh };
+  fh = Math.min(vh * 0.52, vw * 0.72 * CFG.ratio, 620);
+  fw = fh / CFG.ratio;
+  guides.port = { x: (vw - fw) / 2, y: cy - fh / 2, w: fw, h: fh };
+  const g = guides[orient];
+  const s = app.style;
+  s.setProperty('--fx', g.x + 'px'); s.setProperty('--fy', g.y + 'px');
+  s.setProperty('--fw', g.w + 'px'); s.setProperty('--fh', g.h + 'px');
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  overlay.width = Math.round(vw * dpr); overlay.height = Math.round(vh * dpr);
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  app.dataset.orient = orient;
+}
+addEventListener('resize', layout);
+
+// object-fit: cover 的映射参数
+function cover() {
+  const W = video.videoWidth, H = video.videoHeight, vw = innerWidth, vh = innerHeight;
+  const s = Math.max(vw / W, vh / H);
+  return { s, ox: (vw - W * s) / 2, oy: (vh - H * s) / 2, W, H };
+}
+function guideInVideo(o) {
+  const c = cover(), g = guides[o];
+  return { x: (g.x - c.ox) / c.s, y: (g.y - c.oy) / c.s, w: g.w / c.s, h: g.h / c.s };
+}
+
+/* ====================== 证件边框检测 ====================== */
+const pc = document.createElement('canvas');
+const pctx = pc.getContext('2d', { willReadFrequently: true });
+let B = null;
+function bufs(n) {
+  if (!B || B.n !== n) B = { n, gray: new Float32Array(n), tmp: new Float32Array(n), gx: new Float32Array(n), gy: new Float32Array(n) };
+  return B;
+}
+function median(arr) {
+  const a = Array.from(arr).sort((x, y) => x - y);
+  return a[a.length >> 1];
+}
+
+// 在取景框附近区域检测四条边，返回四边形（检测坐标系）
+function analyze(gv, o) {
+  const W = video.videoWidth, H = video.videoHeight;
+  const MO = CFG.bandOut;
+  const k = CFG.procLong / Math.max(gv.w, gv.h);
+  const rx = gv.x - gv.w * MO, ry = gv.y - gv.h * MO, rw = gv.w * (1 + 2 * MO), rh = gv.h * (1 + 2 * MO);
+  const w = Math.round(rw * k), h = Math.round(rh * k);
+  const sx0 = Math.max(0, rx), sy0 = Math.max(0, ry), sx1 = Math.min(W, rx + rw), sy1 = Math.min(H, ry + rh);
+  if (sx1 - sx0 < 20 || sy1 - sy0 < 20 || w < 20 || h < 20) return null;
+  if (pc.width !== w || pc.height !== h) { pc.width = w; pc.height = h; }
+  pctx.fillStyle = '#000'; pctx.fillRect(0, 0, w, h);
+  const dx0 = (sx0 - rx) * k, dy0 = (sy0 - ry) * k, dw = (sx1 - sx0) * k, dh = (sy1 - sy0) * k;
+  pctx.drawImage(video, sx0, sy0, sx1 - sx0, sy1 - sy0, dx0, dy0, dw, dh);
+  const vx0 = Math.max(1, Math.ceil(dx0) + 2), vy0 = Math.max(1, Math.ceil(dy0) + 2);
+  const vx1 = Math.min(w - 2, Math.floor(dx0 + dw) - 3), vy1 = Math.min(h - 2, Math.floor(dy0 + dh) - 3);
+
+  const d = pctx.getImageData(0, 0, w, h).data;
+  const n = w * h, b = bufs(n), G = b.gray, Tm = b.tmp, GX = b.gx, GY = b.gy;
+  // 按 R/G/B 三个通道分别求梯度取最大值：红色卡头放在深色桌面上时亮度接近，只看灰度会丢边
+  GX.fill(0); GY.fill(0);
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0, j = ch; i < n; i++, j += 4) G[i] = d[j];
+    // [1,2,1] 可分离模糊，压掉纸面/墙面纹理
+    for (let y = 0; y < h; y++) {
+      const r = y * w;
+      Tm[r] = G[r]; Tm[r + w - 1] = G[r + w - 1];
+      for (let x = 1; x < w - 1; x++) Tm[r + x] = (G[r + x - 1] + 2 * G[r + x] + G[r + x + 1]) * 0.25;
+    }
+    for (let x = 0; x < w; x++) { G[x] = Tm[x]; G[n - w + x] = Tm[n - w + x]; }
+    for (let y = 1; y < h - 1; y++) {
+      const r = y * w;
+      for (let x = 0; x < w; x++) G[r + x] = (Tm[r + x - w] + 2 * Tm[r + x] + Tm[r + x + w]) * 0.25;
+    }
+    // Sobel
+    for (let y = vy0; y <= vy1; y++) {
+      for (let x = vx0; x <= vx1; x++) {
+        const i = y * w + x;
+        const a = G[i - w - 1], bb = G[i - w], c = G[i - w + 1], l = G[i - 1], rr = G[i + 1], g = G[i + w - 1], hh = G[i + w], ii = G[i + w + 1];
+        const gx = Math.abs((c + 2 * rr + ii) - (a + 2 * l + g)) * 0.25;
+        const gy = Math.abs((g + 2 * hh + ii) - (a + 2 * bb + c)) * 0.25;
+        if (gx > GX[i]) GX[i] = gx;
+        if (gy > GY[i]) GY[i] = gy;
+      }
+    }
+  }
+
+  const box = { x0: MO * gv.w * k, y0: MO * gv.h * k };
+  box.x1 = box.x0 + gv.w * k; box.y1 = box.y0 + gv.h * k;
+  const sides = {};
+  let nSides = 0;
+  for (const sd of ['top', 'bottom', 'left', 'right']) {
+    sides[sd] = detectSide(sd, w, h, box);
+    if (sides[sd]) nSides++;
+  }
+
+  // 亮度 / 反光 / 清晰度（框内中心区域）
+  const ix0 = Math.round(box.x0 + (box.x1 - box.x0) * 0.08), ix1 = Math.round(box.x1 - (box.x1 - box.x0) * 0.08);
+  const iy0 = Math.round(box.y0 + (box.y1 - box.y0) * 0.08), iy1 = Math.round(box.y1 - (box.y1 - box.y0) * 0.08);
+  let sum = 0, glare = 0, sharp = 0, cnt = 0;
+  for (let y = Math.max(1, iy0); y < Math.min(h - 1, iy1); y += 2) {
+    for (let x = Math.max(1, ix0); x < Math.min(w - 1, ix1); x += 2) {
+      const i = y * w + x;
+      const j = i * 4, raw = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+      sum += raw; if (raw >= 250) glare++;
+      sharp += GX[i] + GY[i]; cnt++;
+    }
+  }
+  const m = { bright: cnt ? sum / cnt : 0, glare: cnt ? glare / cnt : 0, sharp: cnt ? sharp / cnt : 0 };
+
+  const res = { ok: false, sides, nSides, box, k, rx, ry, m, o };
+  if (nSides < 4) return res;
+  const { top, bottom, left, right } = sides;
+  const TL = inter(top, left), TR = inter(top, right), BR = inter(bottom, right), BL = inter(bottom, left);
+  const q = [TL, TR, BR, BL];
+  const wT = dist(TL, TR), wB = dist(BL, BR), hL = dist(TL, BL), hR = dist(TR, BR);
+  const qw = (wT + wB) / 2, qh = (hL + hR) / 2;
+  const expRatio = o === 'land' ? CFG.ratio : 1 / CFG.ratio;
+  const bw = box.x1 - box.x0;
+  const okRatio = Math.abs(qw / qh / expRatio - 1) < CFG.ratioTol;
+  const okPersp = wT / wB > 0.85 && wT / wB < 1.18 && hL / hR > 0.85 && hL / hR < 1.18;
+  const okSize = qw / bw > 0.8 && qw / bw < 1.22;
+  res.quad = q;
+  res.ok = okRatio && okPersp && okSize;
+  return res;
+
+  function detectSide(sd, w, h, box) {
+    const horiz = sd === 'top' || sd === 'bottom';
+    const A = horiz ? GY : GX;
+    const a0 = horiz ? box.x0 : box.y0, len = horiz ? box.x1 - box.x0 : box.y1 - box.y0;
+    const thick = horiz ? box.y1 - box.y0 : box.x1 - box.x0;
+    const edge = sd === 'top' ? box.y0 : sd === 'bottom' ? box.y1 : sd === 'left' ? box.x0 : box.x1;
+    const out = sd === 'top' || sd === 'left' ? -1 : 1;
+    const lim = horiz ? h : w;
+    const pA = edge + out * CFG.bandOut * thick * 0.92, pB = edge - out * CFG.bandIn * thick;
+    const pmin = Math.max(2, Math.round(Math.min(pA, pB))), pmax = Math.min(lim - 3, Math.round(Math.max(pA, pB)));
+    const L = pmax - pmin + 1;
+    if (L < 6) return null;
+    const N = CFG.segments, s0 = a0 + len * 0.07, segL = len * 0.86 / N;
+    const prof = new Float32Array(L), sm = new Float32Array(L);
+    const all = [];
+    for (let s = 0; s < N; s++) {
+      const ta = Math.round(s0 + s * segL), tb = Math.round(s0 + (s + 1) * segL), cn = tb - ta;
+      if (cn <= 0) continue;
+      for (let q = 0; q < L; q++) {
+        const p = pmin + q; let acc = 0;
+        if (horiz) { const r = p * w; for (let t = ta; t < tb; t++) acc += A[r + t]; }
+        else { for (let t = ta; t < tb; t++) acc += A[t * w + p]; }
+        prof[q] = acc / cn;
+      }
+      let mx = 0;
+      for (let q = 0; q < L; q++) {
+        sm[q] = (prof[Math.max(0, q - 1)] + 2 * prof[q] + prof[Math.min(L - 1, q + 1)]) * 0.25;
+        if (sm[q] > mx) mx = sm[q];
+      }
+      if (mx < CFG.minEdge || mx < CFG.relEdge * median(sm)) continue;
+      const list = [];
+      for (let q = 1; q < L - 1; q++) if (sm[q] >= mx * 0.5 && sm[q] >= sm[q - 1] && sm[q] > sm[q + 1]) list.push({ a: (ta + tb) / 2, p: pmin + q, v: sm[q], si: s });
+      list.sort((x, y) => y.v - x.v);
+      all.push(...list.slice(0, 3));
+    }
+    if (all.length < 2) return null;
+    const need = Math.ceil(N * CFG.minInlierFrac);
+    const tol = Math.max(1.5, thick * 0.014);
+    const lines = [];
+    let bestCnt = 0;
+    for (let i = 0; i < all.length; i++) {
+      for (let j = i + 1; j < all.length; j++) {
+        const P = all[i], Q = all[j];
+        if (P.si === Q.si) continue;
+        const sl = (Q.p - P.p) / (Q.a - P.a);
+        if (Math.abs(sl) > CFG.maxSlope) continue;
+        const c = P.p - sl * P.a;
+        const seen = new Set();
+        for (const C of all) if (Math.abs(C.p - (c + sl * C.a)) <= tol) seen.add(C.si);
+        if (seen.size >= need) { lines.push({ sl, c, cnt: seen.size }); if (seen.size > bestCnt) bestCnt = seen.size; }
+      }
+    }
+    if (!lines.length) return null;
+    // 在接近最佳的直线中取最靠外的那条：卡片外边框，而不是卡面内部的色块边
+    const mid = a0 + len / 2;
+    let pick = null;
+    for (const ln of lines) {
+      if (ln.cnt < bestCnt - 2) continue;
+      const pos = ln.c + ln.sl * mid;
+      if (!pick || pos * out > pick.pos * out) pick = { ...ln, pos };
+    }
+    // 最小二乘重拟合
+    const bySeg = new Map();
+    for (const C of all) {
+      const e = Math.abs(C.p - (pick.c + pick.sl * C.a));
+      if (e <= tol * 1.5 && (!bySeg.has(C.si) || e < bySeg.get(C.si).e)) bySeg.set(C.si, { a: C.a, p: C.p, e });
+    }
+    const pts = [...bySeg.values()];
+    let c = pick.c, sl = pick.sl;
+    if (pts.length >= 3) {
+      let sa = 0, sp = 0, saa = 0, sap = 0;
+      for (const pt of pts) { sa += pt.a; sp += pt.p; saa += pt.a * pt.a; sap += pt.a * pt.p; }
+      const nn = pts.length, den = nn * saa - sa * sa;
+      if (Math.abs(den) > 1e-6) { sl = (nn * sap - sa * sp) / den; c = (sp - sl * sa) / nn; }
+    }
+    return { c, b: sl, n: pts.length, horiz };
+  }
+}
+// 水平线 y=c+b·x 与 竖直线 x=c+b·y 的交点
+function inter(hl, vl) { const x = (vl.c + vl.b * hl.c) / (1 - vl.b * hl.b); return [x, hl.c + hl.b * x]; }
+function dist(p, q) { return Math.hypot(p[0] - q[0], p[1] - q[1]); }
+function procToVideo(r, p) { return [r.rx + p[0] / r.k, r.ry + p[1] / r.k]; }
+function procToScreen(r, p) { const c = cover(), v = procToVideo(r, p); return [c.ox + v[0] * c.s, c.oy + v[1] * c.s]; }
+
+/* ====================== 叠加层绘制 ====================== */
+function clearOverlay() { octx.clearRect(0, 0, innerWidth, innerHeight); }
+function drawOverlay(r) {
+  clearOverlay();
+  if (!r) return;
+  if (DEBUG) {
+    const a = procToScreen(r, [0, 0]), z = procToScreen(r, [pc.width, pc.height]);
+    octx.strokeStyle = 'rgba(0,200,255,.6)'; octx.lineWidth = 1; octx.setLineDash([4, 4]);
+    octx.strokeRect(a[0], a[1], z[0] - a[0], z[1] - a[1]); octx.setLineDash([]);
+    $('debug').textContent = `orient ${r.o}  sides ${r.nSides}/4  ok ${r.ok}\nbright ${r.m.bright.toFixed(0)}  glare ${(r.m.glare * 100).toFixed(1)}%  sharp ${r.m.sharp.toFixed(1)}\nstable ${stable}  state ${state}\nface ${faceStatus} ${faceState ? (faceState.ok ? 'OK' : faceState.kind) + (faceState.f && faceState.f.found ? ` u${faceState.f.u.toFixed(2)} v${faceState.f.v.toFixed(2)} w${faceState.f.w.toFixed(2)} s${faceState.f.score.toFixed(2)}` : '') : '-'}  miss ${faceMiss}`;
+  }
+  octx.lineCap = 'round'; octx.lineJoin = 'round';
+  if (r.ok) {
+    const q = r.quad.map(p => procToScreen(r, p));
+    const col = state === 'countdown' ? '#FF4D6A' : '#3DDC97';
+    octx.shadowColor = col; octx.shadowBlur = 10;
+    octx.strokeStyle = col; octx.lineWidth = 2.5;
+    octx.beginPath(); q.forEach((p, i) => i ? octx.lineTo(p[0], p[1]) : octx.moveTo(p[0], p[1])); octx.closePath(); octx.stroke();
+    octx.shadowBlur = 0;
+    // 四角 L 形标记
+    octx.lineWidth = 5;
+    for (let i = 0; i < 4; i++) {
+      const p = q[i], n1 = q[(i + 1) % 4], n2 = q[(i + 3) % 4];
+      const L = 22;
+      const u1 = norm(n1[0] - p[0], n1[1] - p[1]), u2 = norm(n2[0] - p[0], n2[1] - p[1]);
+      octx.beginPath();
+      octx.moveTo(p[0] + u1[0] * L, p[1] + u1[1] * L); octx.lineTo(p[0], p[1]); octx.lineTo(p[0] + u2[0] * L, p[1] + u2[1] * L);
+      octx.stroke();
+    }
+  } else {
+    // 只识别到部分边：画出已识别的边
+    octx.strokeStyle = 'rgba(255,210,122,.95)'; octx.lineWidth = 3;
+    const bx = r.box;
+    for (const [sd, ln] of Object.entries(r.sides)) {
+      if (!ln) continue;
+      let p1, p2;
+      if (ln.horiz) { p1 = [bx.x0, ln.c + ln.b * bx.x0]; p2 = [bx.x1, ln.c + ln.b * bx.x1]; }
+      else { p1 = [ln.c + ln.b * bx.y0, bx.y0]; p2 = [ln.c + ln.b * bx.y1, bx.y1]; }
+      const s1 = procToScreen(r, p1), s2 = procToScreen(r, p2);
+      octx.beginPath(); octx.moveTo(s1[0], s1[1]); octx.lineTo(s2[0], s2[1]); octx.stroke();
+    }
+  }
+}
+function norm(x, y) { const l = Math.hypot(x, y) || 1; return [x / l, y / l]; }
+
+/* ====================== 主循环 ====================== */
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (state !== 'framing' && state !== 'countdown') return;
+  if (!video.videoWidth || video.readyState < 2) return;
+  if (now - lastProc < CFG.procInterval) return;
+  lastProc = now;
+
+  const r = analyze(guideInVideo(orient), orient);
+
+  if (state === 'framing') {
+    if (CFG.autoRotate && !(r && r.ok)) {
+      const o2 = orient === 'land' ? 'port' : 'land';
+      const r2 = analyze(guideInVideo(o2), o2);
+      if (r2 && r2.ok) {
+        if (++otherHits >= 3) { orient = o2; layout(); otherHits = 0; stable = 0; prevQuad = null; }
+      } else otherHits = 0;
+    } else otherHits = 0;
+
+    drawOverlay(r);
+    let h = null;
+    if (r && r.ok) {
+      const bw = r.box.x1 - r.box.x0;
+      const mv = prevQuad ? Math.max(...r.quad.map((p, i) => dist(p, prevQuad[i]))) / bw : 1;
+      prevQuad = r.quad;
+      const dark = r.m.bright < CFG.minBright, glare = r.m.glare > CFG.maxGlare;
+      if (dark || glare) stable = 0;
+      else if (mv < CFG.stableMove) stable++;
+      else stable = 1;
+      if (!dark && !glare && side === 'front') checkFaceLive(r, now);
+      const fresh = faceState && now - faceState.t < CFG.faceFresh;
+      setFaceGuide(side !== 'front' || !fresh ? '' : faceState.ok ? 'ok' : faceMiss >= CFG.faceMissHint ? 'bad' : '');
+      h = dark ? 'tooDark' : glare ? 'glare' : faceHint() || 'holdStill';
+      // 卡片稳定 + （正面）人像在框内，才开始倒计时
+      if (stable >= CFG.stableFrames && faceOkNow(now)) { startCountdown(now); return; }
+    } else {
+      stable = 0; prevQuad = null; faceState = null; faceMiss = 0; setFaceGuide('');
+      if (r && r.m.bright < CFG.minBright) h = 'tooDark';
+      else if (r && r.nSides >= 2) h = 'align';
+    }
+    setHint(h);
+    return;
+  }
+
+  // countdown
+  drawOverlay(r);
+  const el = now - cdStart;
+  if (r && r.ok) {
+    lost = 0;
+    if (side === 'front' && CFG.faceCheck) {
+      checkFaceLive(r, now);
+      if (faceMiss >= CFG.faceMissCancel) { const k = faceState.kind; cancelCountdown(); setFaceGuide('bad'); setHint(k); return; }
+    }
+    const faceOk = faceOkNow(now);
+    if (faceOk) lastGood = r;
+    // 倒计时后段持续挑最清晰的一帧（正面只挑人像检测通过的帧）
+    if (faceOk && el > CFG.countStep * 0.8 && r.m.sharp > bestSharp) { bestSharp = r.m.sharp; grab(r); }
+  } else if (++lost >= CFG.lostFrames) { cancelCountdown(); return; }
+  const c = 3 - Math.floor(el / CFG.countStep);
+  if (c > 0 && c !== shownCount) showCount(c);
+  if (el >= CFG.countStep * 3) {
+    if (!best && lastGood) grab(lastGood);
+    if (!best) { cancelCountdown(); return; }
+    capture();
+  }
+}
+
+function setHint(h) { if (h !== hint) { hint = h; render(); } }
+function showCount(c) {
+  shownCount = c; countEl.textContent = c;
+  countEl.classList.remove('pop'); void countEl.offsetWidth; countEl.classList.add('pop');
+}
+function startCountdown(now) {
+  state = 'countdown'; cdStart = now; lost = 0; best = null; bestSharp = -1; lastGood = null; shownCount = 0; hint = null;
+  showCount(3); render();
+}
+function cancelCountdown() {
+  state = 'framing'; stable = 0; prevQuad = null; best = null; render();
+}
+function grab(r) {
+  const W = video.videoWidth, H = video.videoHeight;
+  if (bestCanvas.width !== W || bestCanvas.height !== H) { bestCanvas.width = W; bestCanvas.height = H; }
+  bestCanvas.getContext('2d').drawImage(video, 0, 0, W, H);
+  best = { quad: r.quad.map(p => procToVideo(r, p)), o: r.o };
+}
+
+/* ====================== 拍照 & 透视校正 ====================== */
+function capture() {
+  state = 'analyzing'; render(); clearOverlay();
+  const f = $('flash'); f.classList.remove('on'); void f.offsetWidth; f.classList.add('on');
+  if (navigator.vibrate) navigator.vibrate(30);
+  const o = best.o;
+  const outW = o === 'land' ? CFG.outLong : Math.round(CFG.outLong / CFG.ratio);
+  const outH = o === 'land' ? Math.round(CFG.outLong / CFG.ratio) : CFG.outLong;
+  const t0 = performance.now();
+  setTimeout(() => {
+    const oc = warp(bestCanvas, best.quad, outW, outH);
+    const url = oc.toDataURL('image/jpeg', 0.92);
+    shotEl.src = url;
+    // 正面：在校正后的卡面上再做一次人像校验，不通过则本次拍摄失败
+    let face = null;
+    if (side === 'front' && CFG.faceCheck) {
+      const W = oc.width, H = oc.height;
+      face = faceStatus === 'ready' ? findFace(oc, [[0, 0], [W, 0], [W, H], [0, H]], CFG.faceSearch, 320) : { found: false };
+      if (face.found && !face.inBox) failKind = 'faceWrongPlace';
+      else failKind = face.found ? null : (faceStatus === 'ready' ? 'noFace' : 'faceLoadFail');
+    } else failKind = null;
+    if (!failKind) { results[side] = url; if (face) results.frontFace = { u: face.u, v: face.v, w: face.w, score: face.score }; }
+    const wait = Math.max(0, CFG.analyzeMs - (performance.now() - t0));
+    setTimeout(() => {
+      if (failKind) { state = 'failed'; setFaceGuide('bad'); render(); return; }
+      state = 'success'; render();
+      document.dispatchEvent(new CustomEvent('idcapture:side', { detail: { side, image: url, face } }));
+    }, wait);
+  }, 30);
+}
+
+// 单位正方形 → 任意四边形 的单应矩阵（Heckbert）
+function sqToQuad(q) {
+  const [x0, y0] = q[0], [x1, y1] = q[1], [x2, y2] = q[2], [x3, y3] = q[3];
+  const sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+  let g = 0, h = 0;
+  if (Math.abs(sx) > 1e-9 || Math.abs(sy) > 1e-9) {
+    const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2, den = dx1 * dy2 - dx2 * dy1;
+    g = (sx * dy2 - dx2 * sy) / den; h = (dx1 * sy - sx * dy1) / den;
+  }
+  return { a: x1 - x0 + g * x1, b: x3 - x0 + h * x3, c: x0, d: y1 - y0 + g * y1, e: y3 - y0 + h * y3, f: y0, g, h };
+}
+function warp(src, quad, outW, outH) {
+  const cx = quad.reduce((s, p) => s + p[0], 0) / 4, cy = quad.reduce((s, p) => s + p[1], 0) / 4;
+  const q = quad.map(p => [cx + (p[0] - cx) * 1.012, cy + (p[1] - cy) * 1.012]); // 略外扩，避免裁到边
+  const M = sqToQuad(q);
+  const sw = src.width, sh = src.height;
+  const sd = src.getContext('2d').getImageData(0, 0, sw, sh).data;
+  const oc = document.createElement('canvas'); oc.width = outW; oc.height = outH;
+  const octx2 = oc.getContext('2d'), img = octx2.createImageData(outW, outH), od = img.data;
+  let o = 0;
+  for (let v = 0; v < outH; v++) {
+    const V = (v + 0.5) / outH;
+    for (let u = 0; u < outW; u++, o += 4) {
+      const U = (u + 0.5) / outW;
+      const den = M.g * U + M.h * V + 1;
+      let x = (M.a * U + M.b * V + M.c) / den - 0.5, y = (M.d * U + M.e * V + M.f) / den - 0.5;
+      if (x < 0) x = 0; else if (x > sw - 1.001) x = sw - 1.001;
+      if (y < 0) y = 0; else if (y > sh - 1.001) y = sh - 1.001;
+      const xi = x | 0, yi = y | 0, fx = x - xi, fy = y - yi;
+      const i00 = (yi * sw + xi) * 4, i10 = i00 + 4, i01 = i00 + sw * 4, i11 = i01 + 4;
+      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      od[o] = sd[i00] * w00 + sd[i10] * w10 + sd[i01] * w01 + sd[i11] * w11;
+      od[o + 1] = sd[i00 + 1] * w00 + sd[i10 + 1] * w10 + sd[i01 + 1] * w01 + sd[i11 + 1] * w11;
+      od[o + 2] = sd[i00 + 2] * w00 + sd[i10 + 2] * w10 + sd[i01 + 2] * w01 + sd[i11 + 2] * w11;
+      od[o + 3] = 255;
+    }
+  }
+  octx2.putImageData(img, 0, 0);
+  return oc;
+}
+
+/* ====================== 界面状态 ====================== */
+function render() {
+  app.dataset.state = state; app.dataset.side = side;
+  let title = '', sub = '';
+  if (state === 'framing') {
+    title = side === 'front' ? T.frontTitle : T.backTitle;
+    const fh = !hint ? faceHint() : null;   // 人像检测加载中 / 加载失败也要提示
+    sub = hint ? T[hint] : fh ? T[fh] : side === 'front' && CFG.faceCheck ? T.frontSub : T.autoSub;
+    subEl.classList.toggle('hint', !!(hint || fh));
+    titleEl.textContent = title; subEl.textContent = sub;
+    return;
+  }
+  else if (state === 'failed') { title = T.failTitle; sub = T[failKind] || T.failSub; $('nextBtn').textContent = T.retake; }
+  else if (state === 'countdown') { title = T.holdTitle; sub = T.holdSub; }
+  else if (state === 'analyzing') { title = T.analyzing; }
+  else if (state === 'success') { title = T.success; sub = side === 'front' ? T.nextBack : T.bothDone; $('nextBtn').textContent = side === 'front' ? T.scanBack : T.finish; }
+  titleEl.textContent = title; subEl.textContent = sub;
+  subEl.classList.toggle('hint', state === 'framing' && !!hint);
+}
+function startSide(s) {
+  side = s; state = 'framing'; orient = 'land'; hint = null;
+  stable = 0; prevQuad = null; otherHits = 0; best = null;
+  faceState = null; faceMiss = 0; failKind = null; setFaceGuide('');
+  shotEl.removeAttribute('src');
+  layout(); render();
+  if (demo) demo.reset();
+}
+
+/* ====================== 相机 ====================== */
+async function startCamera(useDemo) {
+  const err = $('errMsg'); err.hidden = true;
+  usedDemo = !!useDemo;
+  try {
+    if (useDemo) { demo = makeDemo(); stream = demo.stream; }
+    else {
+      if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw Object.assign(new Error('insecure'), { name: 'Insecure' });
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      });
+      const track = stream.getVideoTracks()[0];
+      try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (_) {}
+    }
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    $('startScreen').classList.remove('show');
+    startSide('front');
+  } catch (e) {
+    const msg = e.name === 'NotAllowedError' || e.name === 'SecurityError' ? T.errPerm
+      : e.name === 'Insecure' ? T.errInsecure
+      : e.name === 'NotFoundError' || e.name === 'OverconstrainedError' ? T.errNoCam
+      : T.errGeneric + (e.message || e.name);
+    let framed = false; try { framed = window.top !== window; } catch (_) { framed = true; }
+    err.textContent = framed && (e.name === 'NotAllowedError' || e.name === 'SecurityError' || e.name === 'Insecure') ? T.errFramed : msg;
+    err.hidden = false;
+    $('startBtn').textContent = T.retry;
+  }
+}
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (demo) demo.stop();
+  stream = null; demo = null; video.srcObject = null;
+}
+
+/* ====================== 演示模式（无相机时用合成画面） ====================== */
+function makeDemo() {
+  const c = document.createElement('canvas');
+  const sc = 1280 / Math.max(innerWidth, innerHeight);
+  c.width = Math.round(innerWidth * sc); c.height = Math.round(innerHeight * sc);
+  const x = c.getContext('2d');
+  const bg = document.createElement('canvas'); bg.width = c.width; bg.height = c.height;
+  { const b = bg.getContext('2d'); b.fillStyle = '#5b4f45'; b.fillRect(0, 0, c.width, c.height);
+    const id = b.getImageData(0, 0, c.width, c.height), dd = id.data;
+    for (let i = 0; i < dd.length; i += 4) { const nz = (Math.random() - 0.5) * 26; dd[i] += nz; dd[i + 1] += nz; dd[i + 2] += nz; }
+    b.putImageData(id, 0, 0); }
+  const cards = { front: sampleCard('front'), back: sampleCard('back') };
+  const cardPort = params.get('demo') === 'port';
+  let t0 = performance.now(), raf = 0, alive = true;
+  const ease = t => t < 0 ? 0 : t > 1 ? 1 : t * t * (3 - 2 * t);
+  function frame(now) {
+    if (!alive) return;
+    raf = requestAnimationFrame(frame);
+    x.drawImage(bg, 0, 0);
+    if (!guides.land) return;
+    const t = (now - t0) / 1000;
+    // 目标：对齐取景框（演示画面和视口同比例，屏幕坐标 × sc 即画面坐标）
+    const g = guides[cardPort ? 'port' : 'land'];
+    const tw = (cardPort ? g.h : g.w) * sc * 0.96, th = tw / CFG.ratio;
+    const tcx = (g.x + g.w / 2) * sc, tcy = (g.y + g.h / 2) * sc;
+    const p = ease((t - 0.6) / 1.6);
+    const cx = tcx + (1 - p) * c.width * 0.42, cy = tcy + (1 - p) * c.height * 0.22;
+    const s = 0.72 + 0.28 * p;
+    const rot = (1 - p) * 0.28 + 0.015 + (cardPort ? Math.PI / 2 : 0) + (params.get('demo') === 'flip' ? Math.PI : 0);
+    const jit = p >= 1 ? Math.sin(t * 7) * 0.6 : 0;
+    x.save(); x.translate(cx + jit, cy); x.rotate(rot); x.scale(s, s);
+    x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 24; x.shadowOffsetY = 8;
+    roundRect(x, -tw / 2, -th / 2, tw, th, tw * 0.04); x.fillStyle = '#fff'; x.fill();
+    x.shadowColor = 'transparent';
+    x.clip(); x.drawImage(cards[side] || cards.front, -tw / 2, -th / 2, tw, th);
+    x.restore();
+  }
+  raf = requestAnimationFrame(frame);
+  return {
+    stream: c.captureStream(30),
+    reset() { t0 = performance.now(); },
+    stop() { alive = false; cancelAnimationFrame(raf); },
+  };
+}
+function roundRect(x, l, t, w, h, r) {
+  x.beginPath(); x.moveTo(l + r, t); x.arcTo(l + w, t, l + w, t + h, r); x.arcTo(l + w, t + h, l, t + h, r);
+  x.arcTo(l, t + h, l, t, r); x.arcTo(l, t, l + w, t, r); x.closePath();
+}
+// 演示用的手绘人像（非真人）
+function drawFace(x, P) {
+  const cx = P.x + P.w / 2, cy = P.y + P.h * 0.42, fw = P.w * 0.30, fh = P.h * 0.27;
+  x.save(); x.beginPath(); x.rect(P.x, P.y, P.w, P.h); x.clip();
+  // 衣服 + 脖子
+  x.fillStyle = '#f2f2f2'; x.beginPath(); x.ellipse(cx, P.y + P.h * 1.02, P.w * 0.55, P.h * 0.30, 0, 0, 7); x.fill();
+  x.fillStyle = '#1f2a36'; x.beginPath(); x.moveTo(cx - P.w * 0.5, P.y + P.h); x.lineTo(cx - P.w * 0.12, P.y + P.h * 0.78); x.lineTo(cx, P.y + P.h * 0.9);
+  x.lineTo(cx + P.w * 0.12, P.y + P.h * 0.78); x.lineTo(cx + P.w * 0.5, P.y + P.h); x.fill();
+  x.fillStyle = '#c98e62'; x.fillRect(cx - fw * 0.42, cy + fh * 0.7, fw * 0.84, fh * 0.75);
+  // 头发（后）
+  x.fillStyle = '#1a1411'; x.beginPath(); x.ellipse(cx, cy - fh * 0.12, fw * 1.12, fh * 1.12, 0, 0, 7); x.fill();
+  // 脸
+  const sk = x.createRadialGradient(cx - fw * 0.2, cy - fh * 0.2, fw * 0.2, cx, cy, fw * 1.2);
+  sk.addColorStop(0, '#f0c39a'); sk.addColorStop(0.7, '#d9a274'); sk.addColorStop(1, '#b77c50');
+  x.fillStyle = sk; x.beginPath(); x.ellipse(cx, cy + fh * 0.05, fw * 0.92, fh * 1.05, 0, 0, 7); x.fill();
+  // 耳朵
+  x.fillStyle = '#c98e62';
+  x.beginPath(); x.ellipse(cx - fw * 0.93, cy + fh * 0.08, fw * 0.14, fh * 0.22, 0, 0, 7); x.fill();
+  x.beginPath(); x.ellipse(cx + fw * 0.93, cy + fh * 0.08, fw * 0.14, fh * 0.22, 0, 0, 7); x.fill();
+  // 刘海
+  x.fillStyle = '#1a1411'; x.beginPath(); x.ellipse(cx, cy - fh * 0.78, fw * 0.95, fh * 0.42, 0, Math.PI, 0); x.fill();
+  x.beginPath(); x.ellipse(cx, cy - fh * 0.72, fw * 0.95, fh * 0.2, 0, 0, Math.PI); x.fill();
+  // 眉毛
+  x.strokeStyle = '#2a1d16'; x.lineWidth = fh * 0.07; x.lineCap = 'round';
+  for (const s of [-1, 1]) { x.beginPath(); x.moveTo(cx + s * fw * 0.18, cy - fh * 0.3); x.quadraticCurveTo(cx + s * fw * 0.4, cy - fh * 0.4, cx + s * fw * 0.62, cy - fh * 0.3); x.stroke(); }
+  // 眼睛
+  for (const s of [-1, 1]) {
+    const ex = cx + s * fw * 0.4, ey = cy - fh * 0.12;
+    x.fillStyle = '#fbf6f0'; x.beginPath(); x.ellipse(ex, ey, fw * 0.17, fh * 0.075, 0, 0, 7); x.fill();
+    x.fillStyle = '#3b2416'; x.beginPath(); x.arc(ex, ey, fh * 0.07, 0, 7); x.fill();
+    x.fillStyle = '#0d0907'; x.beginPath(); x.arc(ex, ey, fh * 0.035, 0, 7); x.fill();
+    x.strokeStyle = '#2a1d16'; x.lineWidth = fh * 0.025; x.beginPath(); x.ellipse(ex, ey, fw * 0.17, fh * 0.075, 0, Math.PI, 0); x.stroke();
+  }
+  // 鼻子
+  x.strokeStyle = 'rgba(120,70,40,.7)'; x.lineWidth = fh * 0.035;
+  x.beginPath(); x.moveTo(cx - fw * 0.02, cy - fh * 0.05); x.lineTo(cx - fw * 0.1, cy + fh * 0.28); x.quadraticCurveTo(cx, cy + fh * 0.36, cx + fw * 0.12, cy + fh * 0.28); x.stroke();
+  // 嘴
+  x.fillStyle = '#a8584a'; x.beginPath(); x.moveTo(cx - fw * 0.3, cy + fh * 0.55); x.quadraticCurveTo(cx, cy + fh * 0.72, cx + fw * 0.3, cy + fh * 0.55);
+  x.quadraticCurveTo(cx, cy + fh * 0.6, cx - fw * 0.3, cy + fh * 0.55); x.fill();
+  x.restore();
+}
+function sampleCard(kind) {
+  const c = document.createElement('canvas'); c.width = 856; c.height = 540;
+  const x = c.getContext('2d');
+  const gr = x.createLinearGradient(0, 0, 856, 540); gr.addColorStop(0, '#eef4fb'); gr.addColorStop(1, '#d9e5f2');
+  x.fillStyle = gr; x.fillRect(0, 0, 856, 540);
+  x.strokeStyle = 'rgba(80,130,190,.12)'; x.lineWidth = 2;
+  for (let k = 0; k < 14; k++) { x.beginPath(); for (let i = 0; i <= 856; i += 8) x.lineTo(i, 300 + k * 14 + Math.sin(i / 40 + k) * 30); x.stroke(); }
+  x.fillStyle = '#1d2b3a'; x.font = '600 26px Menlo, monospace';
+  if (kind === 'front') {
+    // 按 e-KTP 版式：顶部两行居中抬头，左侧 NIK + 字段，右侧照片，照片下方签发地/日期与签名
+    const bgk = x.createLinearGradient(0, 0, 856, 540); bgk.addColorStop(0, '#a9d6ee'); bgk.addColorStop(1, '#d8eef8');
+    x.fillStyle = bgk; x.fillRect(0, 0, 856, 540);
+    x.fillStyle = '#10243a'; x.textAlign = 'center'; x.font = '700 30px Arial';
+    x.fillText('PROVINSI CONTOH', 428, 44); x.fillText('KOTA SAMPLE', 428, 82);
+    x.textAlign = 'left'; x.font = '700 30px Arial'; x.fillText('NIK', 30, 136);
+    x.font = '700 34px Menlo, monospace'; x.fillText(': 0000000000000000', 110, 136);
+    x.font = '600 19px Arial';
+    ['Nama', 'Tempat/Tgl Lahir', 'Jenis Kelamin', 'Alamat', '   RT/RW', '   Kel/Desa', '   Kecamatan', 'Agama', 'Status Perkawinan', 'Pekerjaan', 'Kewarganegaraan', 'Berlaku Hingga']
+      .forEach((s, i) => { x.fillText(s, 30, 176 + i * 28); x.fillText(': SAMPLE', 220, 176 + i * 28); });
+    const P = { x: 0.70 * 856, y: 0.22 * 540, w: 0.25 * 856, h: 0.52 * 540 };
+    x.fillStyle = '#c0392b'; x.fillRect(P.x, P.y, P.w, P.h);
+    if (!params.has('noface') && params.get('demo') !== 'noface') drawFace(x, P);
+    x.fillStyle = '#10243a'; x.font = '600 17px Arial'; x.textAlign = 'center';
+    x.fillText('KOTA SAMPLE', P.x + P.w / 2, P.y + P.h + 24); x.fillText('01-01-2020', P.x + P.w / 2, P.y + P.h + 46);
+    x.strokeStyle = '#10243a'; x.lineWidth = 2; x.beginPath();
+    for (let i = 0; i <= 40; i++) x.lineTo(P.x + 40 + i * 3.4, P.y + P.h + 72 + Math.sin(i * 0.9) * 8);
+    x.stroke(); x.textAlign = 'left';
+    x.save(); x.translate(300, 380); x.rotate(-0.25); x.fillStyle = 'rgba(16,36,58,.08)'; x.font = '800 110px Arial'; x.fillText('SAMPLE', -200, 0); x.restore();
+  } else {
+    x.fillStyle = '#2a3442'; x.fillRect(0, 60, 856, 90);
+    for (let i = 0; i < 70; i++) { x.fillStyle = Math.random() > 0.5 ? '#1d2b3a' : 'transparent'; x.fillRect(40 + i * 6, 200, 4 + (i % 3), 90); }
+    for (let r = 0; r < 12; r++) for (let q = 0; q < 12; q++) if (Math.random() > 0.5) { x.fillStyle = '#1d2b3a'; x.fillRect(640 + q * 14, 200 + r * 14, 14, 14); }
+    x.fillStyle = '#1d2b3a'; x.font = '600 24px Menlo, monospace';
+    x.fillText('SAMPLE · NOT A REAL DOCUMENT', 40, 360); x.fillText('0000-0000-0000', 40, 400);
+  }
+  return c;
+}
+
+/* ====================== 事件 ====================== */
+$('startBtn').onclick = () => startCamera(false);
+$('demoBtn').onclick = () => startCamera(true);
+$('help').onclick = () => $('sheet').classList.add('show');
+$('sheetClose').onclick = () => $('sheet').classList.remove('show');
+$('sheet').onclick = e => { if (e.target.id === 'sheet') $('sheet').classList.remove('show'); };
+$('retakeBtn').onclick = () => startSide(side);
+$('nextBtn').onclick = () => {
+  if (state === 'failed') { startSide(side); return; }
+  if (side === 'front') { startSide('back'); return; }
+  state = 'done'; render(); stopCamera();
+  $('imgFront').src = $('dlFront').href = results.front;
+  $('imgBack').src = $('dlBack').href = results.back;
+  $('doneScreen').classList.add('show');
+  const detail = { front: results.front, back: results.back, frontFace: results.frontFace };
+  if (typeof window.onIdCaptureComplete === 'function') window.onIdCaptureComplete(detail);
+  document.dispatchEvent(new CustomEvent('idcapture:complete', { detail }));
+};
+// 在 claude.ai 预览中下载需走 downloads 能力；本地直接打开时用普通 <a download>
+let dlApi = null;
+try { if (window.claude && window.claude.use) window.claude.use('downloads').then(d => { dlApi = d; }, () => {}); } catch (_) {}
+for (const [id, key, name] of [['dlFront', 'front', 'id_front.jpg'], ['dlBack', 'back', 'id_back.jpg']]) {
+  $(id).addEventListener('click', e => {
+    if (!dlApi || !results[key]) return;
+    e.preventDefault();
+    const b64 = results[key].split(',')[1], bin = atob(b64), u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    dlApi.save({ filename: name, data: new Blob([u8]) }).catch(() => {});
+  });
+}
+$('restartBtn').onclick =() => { $('doneScreen').classList.remove('show'); startCamera(usedDemo); };
+
+layout(); render();
+loadFace();
+requestAnimationFrame(tick);
+if (params.has('demo')) startCamera(true);
+})();
+</script>
+</body>
+</html>
